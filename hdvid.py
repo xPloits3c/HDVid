@@ -56,6 +56,7 @@ AI_MODELS = {
     "quality": ("realesrgan-x4plus", (4,)),          # best for real camera footage, much slower
     "anime":   ("realesrgan-x4plus-anime", (4,)),
 }
+TUNE_THREADS = ("1:2:2", "2:2:4", "4:2:4", "4:4:4", "4:4:8")
 
 
 # ----------------------------------------------------------------- helpers
@@ -86,26 +87,49 @@ def in_wsl() -> bool:
 
 
 class Progress:
-    def __init__(self, total: float, label: str):
+    """One-line progress bar. With unit="frames" it also shows count and speed."""
+
+    def __init__(self, total: float, label: str, unit: str = ""):
         self.total = max(total, 1e-6)
         self.label = label
+        self.unit = unit
         self.t0 = time.time()
         self.last = 0.0
+        self.width = 0
+        # redirected to a file: one update every 30 s is enough
+        self.interval = 0.5 if sys.stdout.isatty() else 30.0
         self.lock = threading.Lock()
 
     def update(self, cur: float, force: bool = False) -> None:
         with self.lock:
             now = time.time()
-            if not force and now - self.last < 0.5:
+            if not force and now - self.last < self.interval:
                 return
             self.last = now
             f = min(cur / self.total, 1.0)
             el = now - self.t0
-            eta = el * (1 - f) / f if f > 0 else 0
-            n = int(f * 30)
-            sys.stdout.write(f"\r  {self.label} [{'#' * n}{'-' * (30 - n)}] {f * 100:5.1f}%  "
-                             f"elapsed {fmt_time(el)}  left {fmt_time(eta)}   ")
+            left = fmt_time(el * (1 - f) / f) if f > 0 else "-:--:--"
+            info = f" {f * 100:5.1f}%"
+            if self.unit:
+                speed = cur / max(el, 1e-6)
+                rate = f"{speed:.1f} fps" if speed >= 1 or not cur else f"{1 / speed:.1f} s/frame"
+                info += f"  {int(cur)}/{int(self.total)} {self.unit}  {rate}"
+            info += f"  elapsed {fmt_time(el)}  left {left}"
+            # fit the terminal: a wrapped line cannot be redrawn with \r
+            cols = shutil.get_terminal_size((100, 24)).columns
+            size = max(5, min(30, cols - len(self.label) - len(info) - 6))
+            n = int(f * size)
+            line = f"  {self.label} [{'#' * n}{'-' * (size - n)}]{info}"[:max(cols - 1, 1)]
+            sys.stdout.write("\r" + line.ljust(min(self.width, max(cols - 1, 1))))
             sys.stdout.flush()
+            self.width = len(line)
+
+    def message(self, msg: str) -> None:
+        """Print a line without leaving pieces of the bar behind."""
+        with self.lock:
+            sys.stdout.write("\r" + " " * self.width + "\r")
+            self.width = 0
+            log(msg)
 
     def done(self) -> None:
         self.update(self.total, force=True)
@@ -328,24 +352,88 @@ def esrgan_error_hint(output: str) -> str:
     return ""
 
 
-def upscale_ai(src: Path, dst: Path, info: dict, args, enc: str) -> None:
-    try:
-        from PIL import Image
-    except ImportError:
-        raise RuntimeError("Pillow is required for AI mode:  python -m pip install pillow")
-
-    exe = get_realesrgan(args.esrgan_bin)
+def plan_ai(info: dict, args) -> tuple:
+    """-> model, scale, AI input W, H, ffmpeg pre-filter"""
     W, H = info["w"], info["h"]
     short = TARGETS[args.target]
     model, scale = pick_ai_scale(args.model, min(W, H), short)
-    nw, nh = target_size(W, H, short)
     pre = ""
     if args.turbo and min(W, H) * scale > short:
         # shrink the input so the AI output lands exactly on the target:
         # fewer pixels for the GPU (e.g. 720p->1080p x2: ~2.2x faster)
+        nw, nh = target_size(W, H, short)
         W, H = round(nw / scale), round(nh / scale)
         pre = f"scale={W}:{H}:flags=lanczos,"
         log(f"[i] Turbo: AI input reduced to {W}x{H}")
+    return model, scale, W, H, pre
+
+
+def esrgan_cmd(exe: Path, model: str, scale: int, args, threads: str) -> list:
+    cmd = [str(exe), "-n", model, "-s", str(scale), "-f", "png",
+           "-m", str(exe.parent / "models"), "-j", threads]
+    if args.gpu is not None:
+        cmd += ["-g", str(args.gpu)]
+    if args.tile:
+        cmd += ["-t", str(args.tile)]
+    return cmd
+
+
+def tune(src: Path, info: dict, args) -> None:
+    """Time Real-ESRGAN with several thread settings on real frames of the video."""
+    exe = get_realesrgan(args.esrgan_bin)
+    model, scale, W, H, pre = plan_ai(info, args)
+    want = 40 if args.model == "fast" else 6
+    work = Path(tempfile.mkdtemp(prefix="hdvid_", dir=args.tmp))
+    try:
+        (work / "in").mkdir()
+        r = run_quiet(["ffmpeg", "-v", "error", "-ss", str(info["dur"] / 3), "-i", str(src), "-map", "0:v:0",
+                       "-vf", f"{pre}format=rgb24", "-frames:v", str(want), str(work / "in" / "%08d.png")])
+        n = len(list((work / "in").glob("*.png")))
+        if r.returncode or not n:
+            raise RuntimeError("could not extract sample frames: " + r.stderr)
+        log(f"[i] Tuning {model} x{scale} on {n} frames, {W}x{H} -> {W * scale}x{H * scale}")
+        results, error = [], ""
+        # the first run only warms up the GPU / shader cache
+        for i, threads in enumerate((args.threads, *dict.fromkeys((args.threads, *TUNE_THREADS)))):
+            out = work / "out"
+            out.mkdir()
+            t0 = time.time()
+            r = run_quiet([*esrgan_cmd(exe, model, scale, args, threads), "-i", str(work / "in"), "-o", str(out)])
+            el = time.time() - t0
+            ok = not r.returncode and len(list(out.glob("*.png"))) == n
+            shutil.rmtree(out)
+            if not ok:
+                error = (r.stderr or "") + (r.stdout or "")
+                if i == 0:
+                    raise RuntimeError("Real-ESRGAN failed:\n" + error[-2000:] + esrgan_error_hint(error))
+            if i == 0:
+                continue
+            log(f"    --threads {threads:<8} " + (f"{n / el:6.2f} fps" if ok else "failed (not enough VRAM?)"))
+            if ok:
+                results.append((n / el, threads))
+        if not results:
+            raise RuntimeError("Real-ESRGAN failed:\n" + error[-2000:] + esrgan_error_hint(error))
+        best, threads = max(results)
+        base = next((f for f, t in results if t == args.threads), 0)
+        if base and best < base * 1.05:
+            best, threads = base, args.threads  # under 5% is just noise
+        frames = info["dur"] * info["fps"]
+        log(f"[+] Best: --threads {threads}  (whole video: about {fmt_time(frames / best)} of GPU time)")
+        if not args.turbo and min(info["w"], info["h"]) * scale > TARGETS[args.target]:
+            log("[i] --turbo would also reduce the work here: run --tune --turbo to compare")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def upscale_ai(src: Path, dst: Path, info: dict, args, enc: str) -> None:
+    try:
+        from PIL import Image, ImageChops
+    except ImportError:
+        raise RuntimeError("Pillow is required for AI mode:  python -m pip install pillow")
+
+    exe = get_realesrgan(args.esrgan_bin)
+    nw, nh = target_size(info["w"], info["h"], TARGETS[args.target])
+    model, scale, W, H, pre = plan_ai(info, args)
     UW, UH = W * scale, H * scale
     dur = min(info["dur"], args.test) if args.test else info["dur"]
     total_frames = max(int(round(dur * info["fps"])), 1)
@@ -371,25 +459,33 @@ def upscale_ai(src: Path, dst: Path, info: dict, args, enc: str) -> None:
                "-vf", ",".join(post), *encoder_args(enc, args.crf, args.preset),
                *color_tags(m), *audio_args(info), "-movflags", "+faststart", str(dst)]
 
-    esr_cmd = [str(exe), "-n", model, "-s", str(scale), "-f", "png",
-               "-m", str(exe.parent / "models"), "-j", args.threads]
-    if args.gpu is not None:
-        esr_cmd += ["-g", str(args.gpu)]
-    if args.tile:
-        esr_cmd += ["-t", str(args.tile)]
+    esr_cmd = esrgan_cmd(exe, model, scale, args, args.threads)
 
     q_up: queue.Queue = queue.Queue(maxsize=1)   # chunks ready for the GPU
     q_enc: queue.Queue = queue.Queue(maxsize=1)  # chunks ready for the encoder
     errors: list = []
     stop = threading.Event()
     pool = ThreadPoolExecutor(max_workers=max(2, (os.cpu_count() or 4) // 2))
-    bar = Progress(total_frames, "AI")
+    bar = Progress(total_frames, "AI", unit="frames")
+    gpu_state: tuple = (0, None)  # (frames in finished chunks, output folder of the running chunk)
+    bar_stop = threading.Event()
     frame_bytes = W * H * 3
+    # PNG name -> how many consecutive source frames it stands for
+    repeats: dict = {}
 
     dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     dec_err = StderrCapture(dec.stderr)
     encp = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     enc_err = StderrCapture(encp.stderr)
+
+    def same_frame(a: bytes, b: bytes) -> bool:
+        if a == b:
+            return True
+        if args.dedup <= 0:
+            return False
+        d = ImageChops.difference(Image.frombytes("RGB", (W, H), a), Image.frombytes("RGB", (W, H), b))
+        # 8x8 block averages: compression noise cancels out, a moving cursor does not
+        return max(hi for _, hi in d.reduce(8).getextrema()) <= args.dedup
 
     def save_png(buf: bytes, path: Path) -> None:
         Image.frombytes("RGB", (W, H), buf).save(path, compress_level=1)
@@ -402,21 +498,28 @@ def upscale_ai(src: Path, dst: Path, info: dict, args, enc: str) -> None:
 
     def extractor() -> None:
         idx, chunk, cdir, futs = 0, 0, None, []
+        kept, name = None, ""  # last frame sent to the GPU
         try:
             while not stop.is_set():
                 buf = dec.stdout.read(frame_bytes)
                 if len(buf) < frame_bytes:
                     break
-                if cdir is None:
-                    cdir = work / f"c{chunk:05d}"
-                    (cdir / "in").mkdir(parents=True)
-                futs.append(pool.submit(save_png, buf, cdir / "in" / f"{idx:08d}.png"))
-                idx += 1
+                if kept is not None and same_frame(kept, buf):
+                    repeats[name] += 1
+                    continue
+                # a full chunk leaves only now, when its last frame has no more repeats
                 if len(futs) == args.chunk:
                     for f in futs:
                         f.result()
                     q_up.put(cdir)
                     cdir, futs, chunk = None, [], chunk + 1
+                if cdir is None:
+                    cdir = work / f"c{chunk:05d}"
+                    (cdir / "in").mkdir(parents=True)
+                kept, name = buf, f"{idx:08d}.png"
+                repeats[name] = 1
+                futs.append(pool.submit(save_png, buf, cdir / "in" / name))
+                idx += 1
             if cdir is not None:
                 for f in futs:
                     f.result()
@@ -428,18 +531,32 @@ def upscale_ai(src: Path, dst: Path, info: dict, args, enc: str) -> None:
         finally:
             q_up.put(None)
 
+    def ticker() -> None:
+        # Real-ESRGAN writes one PNG per finished frame: counting them moves the
+        # bar during a chunk, not only at the end of it.
+        shown = 0
+        while not bar_stop.is_set():
+            base, out_dir = gpu_state
+            if out_dir is not None:
+                try:
+                    base += sum(repeats.get(n, 0) for n in os.listdir(out_dir))
+                except OSError:
+                    pass
+            # never 100% here: the last frames still have to be encoded
+            shown = max(shown, min(base, total_frames - 1))
+            bar.update(shown)
+            bar_stop.wait(0.5)
+
     def feeder() -> None:
-        done = 0
         try:
             while True:
                 cdir = q_enc.get()
                 if cdir is None:
                     break
                 files = sorted((cdir / "out").glob("*.png"))
-                for data in pool.map(load_png, files):
-                    encp.stdin.write(data)
-                    done += 1
-                    bar.update(done)
+                for f, data in zip(files, pool.map(load_png, files)):
+                    for _ in range(repeats[f.name]):
+                        encp.stdin.write(data)
                 shutil.rmtree(cdir, ignore_errors=True)
         except Exception as e:  # noqa: BLE001
             errors.append(e)
@@ -452,8 +569,10 @@ def upscale_ai(src: Path, dst: Path, info: dict, args, enc: str) -> None:
 
     t_ext = threading.Thread(target=extractor, daemon=True)
     t_feed = threading.Thread(target=feeder, daemon=True)
+    t_bar = threading.Thread(target=ticker, daemon=True)
     t_ext.start()
     t_feed.start()
+    t_bar.start()
     gpu_logged = False
     try:
         while True:
@@ -462,8 +581,10 @@ def upscale_ai(src: Path, dst: Path, info: dict, args, enc: str) -> None:
                 break
             out = cdir / "out"
             out.mkdir()
+            gpu_state = (gpu_state[0], out)
             r = run_quiet([*esr_cmd, "-i", str(cdir / "in"), "-o", str(out)])
-            n_in = len(list((cdir / "in").glob("*.png")))
+            names_in = [f.name for f in (cdir / "in").glob("*.png")]
+            n_in = len(names_in)
             if r.returncode or len(list(out.glob("*.png"))) < n_in:
                 msg = (r.stderr or "") + (r.stdout or "")
                 raise RuntimeError("Real-ESRGAN failed:\n" + msg[-2000:] + esrgan_error_hint(msg))
@@ -471,12 +592,13 @@ def upscale_ai(src: Path, dst: Path, info: dict, args, enc: str) -> None:
                 gpu_logged = True
                 names = sorted(set(re.findall(r"^\[(\d+) ([^\]]+)\]", r.stderr or "", re.M)))
                 if names:
-                    sys.stdout.write("\r" + " " * 90 + "\r")
-                    log("[i] Real-ESRGAN GPU: " + ", ".join(f"{i} = {n}" for i, n in names[:1]))
+                    bar.message("[i] Real-ESRGAN GPU: " + ", ".join(f"{i} = {n}" for i, n in names[:1]))
+            gpu_state = (gpu_state[0] + sum(repeats[n] for n in names_in), None)
             shutil.rmtree(cdir / "in", ignore_errors=True)
             q_enc.put(cdir)
     except BaseException:
         stop.set()
+        bar_stop.set()
         for p in (dec, encp):
             p.kill()
         raise
@@ -488,11 +610,16 @@ def upscale_ai(src: Path, dst: Path, info: dict, args, enc: str) -> None:
         shutil.rmtree(work, ignore_errors=True)
 
     rc = encp.wait()
+    bar_stop.set()
+    t_bar.join()
     if errors:
         raise errors[0] if isinstance(errors[0], Exception) else RuntimeError(str(errors[0]))
     if rc:
         raise RuntimeError("encoder: " + enc_err.text())
     bar.done()
+    n_src, n_gpu = sum(repeats.values()), len(repeats)
+    if n_src > n_gpu:
+        log(f"[i] Repeated frames skipped: {n_src - n_gpu} of {n_src} ({(1 - n_gpu / n_src) * 100:.0f}% less GPU work)")
 
 
 # ----------------------------------------------------------------- main
@@ -529,6 +656,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="fast = gameplay/screen, quality = camera footage (slow), anime")
     g.add_argument("--turbo", action="store_true",
                    help="shrink the AI input so the output hits the target directly (~2x faster)")
+    g.add_argument("--dedup", type=int, default=0, metavar="N",
+                   help="also skip almost identical frames: 2-3 is prudent, higher values can "
+                        "make slow motion jerky. 0 = only identical frames, no quality loss")
+    g.add_argument("--tune", action="store_true",
+                   help="find the fastest --threads for this PC on a few frames, then exit")
     g.add_argument("--gpu", type=int, help="GPU id (if you have more than one)")
     g.add_argument("--tile", type=int, default=0, help="tile size (lower it if VRAM runs out, e.g. 256)")
     g.add_argument("--threads", default="2:2:2", help="Real-ESRGAN load:proc:save threads")
@@ -550,6 +682,15 @@ def main() -> None:
         sys.exit("No videos found")
     if args.output and len(inputs) > 1:
         sys.exit("-o works with a single file only; use -O for folders")
+
+    if args.tune:
+        try:
+            tune(inputs[0], probe(inputs[0]), args)
+        except KeyboardInterrupt:
+            sys.exit("\n[x] Interrupted")
+        except Exception as e:  # noqa: BLE001
+            sys.exit(f"[x] {e}")
+        return
 
     enc = choose_encoder(args.codec, not args.cpu)
     log(f"[i] HDVid {__version__}  |  encoder: {enc}")
