@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+- AI mode: the progress bar now moves frame by frame instead of once per chunk, with frame count and speed
+- Progress bar adapts to the terminal width
+- AI mode: identical consecutive frames are upscaled only once (same output, less GPU work)
+- `--dedup N`: also skips almost identical frames
+- `--tune`: finds the fastest `--threads` for your PC
+
 ## 2.1.0 - 2026-11-23
 - `--turbo`: shrinks the AI input so the output hits the target directly (~2x faster for 720p -> 1080p)
 - Shows which GPU Real-ESRGAN is using
