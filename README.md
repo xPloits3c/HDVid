@@ -137,6 +137,8 @@ Output files are named `<name>_<target>[_ai][_test].mp4` next to the source (or 
 | `--gpu N` | auto | GPU id when you have more than one (e.g. integrated + dedicated) |
 | `--tile N` | `0` (auto) | Lower it (256, 128) if the GPU runs out of memory |
 | `--threads` | `2:2:2` | Real-ESRGAN load:proc:save threads |
+| `--tune` | off | Test several `--threads` values on a few frames of the video, print the fastest and exit |
+| `--dedup N` | `0` | Also skip *almost* identical frames (2-3 is prudent, higher can make slow motion jerky). Identical frames are always skipped |
 | `--chunk` | `150` | Frames per chunk: lower = less disk space used |
 | `--tmp` | system temp | Temp folder (an SSD is recommended) |
 | `--esrgan-bin` | auto | Path to an existing `realesrgan-ncnn-vulkan` |
@@ -176,7 +178,9 @@ To go faster:
 1. **Use the dedicated GPU**: HDVid prints `Real-ESRGAN GPU: ...` at start. If it shows integrated graphics, try `--gpu 1`.
 2. **`--turbo`**: about 2x faster when the target is not a full multiple of the source (720p → 1080p).
 3. **`--model fast`** (default) is several times faster than `quality`.
-4. **No dedicated GPU?** Use `--mode classic`: it processes a whole video in minutes.
+4. **`--tune`**: finds the fastest `--threads` for your PC. Use the same `--model`, `--target` and `--turbo` as the real run.
+5. **Repeated frames** are upscaled only once, with identical output. It helps with variable frame rate and screen recordings; for anime also try `--dedup 3`.
+6. **No dedicated GPU?** Use `--mode classic`: it processes a whole video in minutes.
 
 ## How it works
 
