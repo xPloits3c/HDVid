@@ -706,9 +706,17 @@ def main() -> None:
         tag = f"{args.target}{'_ai' if args.mode == 'ai' else ''}{'_test' if args.test else ''}"
         dst = args.output or (args.outdir or src.parent) / f"{src.stem}_{tag}.mp4"
         log(f"\n=== [{i}/{len(inputs)}] {src.name}")
-        if dst.exists() and not args.overwrite:
-            log(f"[=] Already exists, skipping: {dst} (use --overwrite)")
-            continue
+        if dst.exists():
+            if not args.overwrite:
+                log(f"[=] Already exists, skipping: {dst} (use --overwrite)")
+                continue
+            try:
+                if dst.samefile(src):
+                    log(f"[x] Output is the input file, skipping: {dst}")
+                    continue
+            except OSError as e:
+                log(f"[x] Cannot compare input and output files: {e}")
+                continue
         try:
             info = probe(src)
             nw, nh = target_size(info["w"], info["h"], TARGETS[args.target])
